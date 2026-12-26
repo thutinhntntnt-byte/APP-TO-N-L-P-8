@@ -1,0 +1,11 @@
+{
+  "name": "goc-toan-8",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node --check server.mjs && node --check public/app.js",
+    "lint": "node --check server.mjs && node --check curriculum.mjs && node --check questions.mjs && node --check public/app.js"
+  }
+}

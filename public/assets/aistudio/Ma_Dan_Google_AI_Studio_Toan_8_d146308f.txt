@@ -1,0 +1,1041 @@
+Hãy tạo app web full-stack tên Góc Toán 8 từ bộ mã hoàn chỉnh dưới đây.
+Tôi cung cấp nội dung nguyên văn cho 7 tệp. Hãy tạo đúng đường dẫn và chép nội dung bên trong từng khối vào tệp tương ứng, không chép dấu mốc TỆP hoặc HẾT TỆP. Giữ nguyên câu hỏi, đáp án, lời giải, luồng tính điểm, lưu chờ gửi và mã kết nối Google Sheets. Dùng máy chủ Node.js trong server.mjs làm entry point preview. Chạy npm run dev, mở cổng PORT do nền tảng cấp (mặc định 3000), phục vụ giao diện và /api/* từ cùng tiến trình. Nếu cần chỉnh cấu hình khởi chạy của môi trường Build, giữ nguyên giao diện và các đường dẫn API. Giao diện chạy trực tiếp bằng HTML, CSS, JavaScript; không phải sinh thêm nội dung, bộ đề hay dự án React.
+
+Kiểm tra Preview sau khi tạo tệp: chuyển đủ bốn mục, đổi giữa Tập 1 và Tập 2, mở Bài 15 để thử thanh mô phỏng, làm bộ 10 câu, xem điểm và lời giải. Thử ở chiều rộng khoảng 390 px và 1.280 px. Nếu chưa có Sheets, mục Ôn luyện vẫn phải chấm điểm và hiển thị trạng thái chưa gửi cùng nút gửi lại. Ghi chú câu hỏi lưu trong trình duyệt của học sinh.
+
+Secrets đặt ở phía máy chủ trong AI Studio: GEMINI_API_KEY (dùng secret tự cấp nếu có), SHEETS_WEB_APP_URL (URL triển khai /exec) và SHEETS_TOKEN (trùng thuộc tính tập lệnh Apps Script). Có thể cấu hình thêm GEMINI_MODEL bằng mã model hỗ trợ generateContent có trong dự án nếu cần. Để trống các secret Sheets đến khi giáo viên triển khai Apps Script. Không đưa khóa thật vào mã nguồn, thông báo, log, hoặc trình duyệt. File Apps Script nhận điểm được cung cấp riêng để giáo viên dán vào Google Sheets.
+
+===== TỆP package.json =====
+{
+  "name": "goc-toan-8",
+  "private": true,
+  "type": "module",
+  "scripts": {"dev": "node server.mjs", "start": "node server.mjs", "build": "node --check server.mjs && node --check public/app.js"}
+}
+===== HẾT TỆP package.json =====
+
+===== TỆP server.mjs =====
+import { createServer } from 'node:http';
+import { randomInt } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { curriculum } from './curriculum.mjs';
+import { questions } from './questions.mjs';
+
+const assets = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+]);
+const chapterBank = new Map(curriculum.map(chapter => [
+  chapter.id, questions.filter(question => chapter.lessons.some(lesson => lesson.id === question.lesson)),
+]));
+const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const identity = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u;
+const sheetsUrl = /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/;
+const sheetsReady = sheetsUrl.test(process.env.SHEETS_WEB_APP_URL || '') && Boolean(process.env.SHEETS_TOKEN);
+const limits = new Map();
+
+function allowed(route, ip, maximum, totalMaximum) {
+  const minute = Math.floor(Date.now() / 60000);
+  for (const [key, entry] of limits) {
+    if (entry.minute !== minute) limits.delete(key);
+  }
+  const key = route + ':' + ip;
+  const global = route + ':total';
+  const count = limits.get(key)?.count ?? 0;
+  const total = limits.get(global)?.count ?? 0;
+  if (count >= maximum || total >= totalMaximum) return false;
+  limits.set(key, { minute, count: count + 1 });
+  limits.set(global, { minute, count: total + 1 });
+  return true;
+}
+
+function shuffle(items) {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+async function readBody(request) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > 16000) {
+      const error = new Error('Dữ liệu gửi lên quá dài.');
+      error.status = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
+  const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new SyntaxError();
+  return value;
+}
+
+function grade(body, bank) {
+  const submitted = body.answers;
+  if (!bank || !Array.isArray(submitted) || submitted.length !== 10) return null;
+  const answers = new Map();
+  for (const item of submitted) {
+    if (!item || answers.has(item.id)) return null;
+    answers.set(item.id, item.choice);
+  }
+  if (bank.some(q => !answers.has(q.id) || (answers.get(q.id) !== null && !q.options.includes(answers.get(q.id))))) {
+    return null;
+  }
+  const byId = new Map(bank.map(question => [question.id, question]));
+  const review = submitted.map(({ id, choice }) => {
+    const q = byId.get(id);
+    return { id, lesson: q.lesson, prompt: q.prompt, choice, correct: q.correct, ok: choice === q.correct, explanation: q.explanation };
+  });
+  return { score: review.filter(item => item.ok).length, total: 10, review };
+}
+
+async function recordAttempt(body, result, chapter) {
+  const data = {
+    token: process.env.SHEETS_TOKEN,
+    id: body.attemptId,
+    student: body.student,
+    className: body.className,
+    chapter: chapter.id,
+    title: chapter.title,
+    score: result.score,
+    details: result.review.map(item => 'Bài ' + item.lesson + ' • ' + (item.ok ? 'Đúng' : item.choice === null ? 'Bỏ trống' : 'Sai') + ' • ' + item.prompt).join('\n'),
+  };
+  try {
+    const response = await fetch(process.env.SHEETS_WEB_APP_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(17000),
+    });
+    return response.ok && (await response.json()).ok === true;
+  } catch {
+    return false;
+  }
+}
+
+async function askGemini(question, lesson) {
+  const key = process.env.GEMINI_API_KEY;
+  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  if (!key || !/^[a-z0-9.-]+$/.test(model)) return null;
+  try {
+    const response = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: 'Bạn là trợ lý Toán lớp 8, nói tiếng Việt, xưng hô thân thiện với học sinh. Chỉ hỗ trợ Toán 8. Đọc đề, hỏi lại nếu thiếu dữ kiện. Đưa ra một gợi ý cho bước đầu, sau đó giải thích từng bước khi người học yêu cầu, và nhắc kiểm tra kết quả. Dùng văn bản thường, kí hiệu Toán dễ đọc, diễn đạt ngắn. Không hỏi thông tin định danh.' }] },
+        contents: [{ parts: [{ text: 'Bài đang học: ' + lesson.title + '\nKiến thức ôn tập: ' + lesson.summary + '\nCâu hỏi của em: ' + question }] }],
+        generationConfig: { maxOutputTokens: 850 },
+      }),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text || '').join('\n').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+createServer(async (request, response) => {
+  function json(status, value) {
+    response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    response.end(JSON.stringify(value));
+  }
+  try {
+    const url = new URL(request.url, 'http://localhost');
+    const path = url.pathname;
+    if (request.method === 'GET' && assets.has(path)) {
+      const [file, type] = assets.get(path);
+      const bytes = await readFile(new URL('./public/' + file, import.meta.url));
+      response.writeHead(200, { 'content-type': type, 'x-content-type-options': 'nosniff' });
+      return response.end(bytes);
+    }
+
+    if (request.method === 'GET' && path === '/api/course') {
+      return json(200, { curriculum });
+    }
+    if (request.method === 'GET' && path === '/api/quiz') {
+      const bank = chapterBank.get(Number(url.searchParams.get('chapter')));
+      if (!bank) return json(404, { error: 'Chương này chưa có đề ôn.' });
+      const publicItems = shuffle(bank).map(({ id, prompt, options }) => ({ id, prompt, options: shuffle(options) }));
+      return json(200, { attemptId: globalThis.crypto.randomUUID(), questions: publicItems });
+    }
+    if (request.method === 'POST' && ['/api/grade', '/api/submit', '/api/ask'].includes(path)) {
+      const ip = request.socket.remoteAddress || 'unknown';
+      const maximum = path === '/api/ask' ? 40 : 100;
+      if (!allowed(path, ip, maximum, maximum * 3)) {
+        return json(429, { error: 'Có nhiều lượt truy cập. Em thử lại sau một phút nhé.' });
+      }
+      const body = await readBody(request);
+      if (path === '/api/ask') {
+        const lesson = curriculum.flatMap(chapter => chapter.lessons).find(item => item.id === body.lesson);
+        const question = typeof body.question === 'string' ? body.question.trim() : '';
+        if (!lesson || question.length < 5 || question.length > 1200) return json(400, { error: 'Em hãy nhập câu hỏi từ 5 đến 1.200 kí tự.' });
+        const answer = await askGemini(question, lesson);
+        return json(200, { answer: answer || lesson.summary + '\n\nVí dụ cùng bài: ' + lesson.example, fallback: !answer });
+      }
+
+      const chapter = curriculum.find(item => item.id === body.chapter);
+      const result = grade(body, chapterBank.get(body.chapter));
+      if (!chapter || !result || !uuid.test(body.attemptId)) return json(400, { error: 'Đề hoặc câu trả lời không hợp lệ.' });
+      if (path === '/api/grade') return json(200, result);
+      if (typeof body.student !== 'string' || typeof body.className !== 'string'
+        || !identity.test(body.student) || !identity.test(body.className)) {
+        return json(400, { error: 'Kiểm tra lại mã học sinh và lớp. Mỗi mục tối đa 40 kí tự.' });
+      }
+      if (!sheetsReady) return json(503, { error: 'Ứng dụng chưa kết nối Google Sheets.' });
+      if (!await recordAttempt(body, result, chapter)) {
+        return json(502, { error: 'Chưa nhận được xác nhận từ Google Sheets.' });
+      }
+      return json(200, { saved: true });
+    }
+    return json(404, { error: 'Không tìm thấy trang.' });
+  } catch (error) {
+    return json(error.status || (error instanceof SyntaxError ? 400 : 500), { error: error.status === 413 ? error.message : 'Ứng dụng chưa xử lí được yêu cầu. Em hãy thử lại.' });
+  }
+}).listen(Number(process.env.PORT || 3000), '0.0.0.0', () => {
+  console.log('Góc Toán 8 đang chạy.');
+});
+===== HẾT TỆP server.mjs =====
+
+===== TỆP curriculum.mjs =====
+const chapters = [
+  ['Đa thức', 1, 5],
+  ['Hằng đẳng thức đáng nhớ và ứng dụng', 6, 9],
+  ['Tứ giác', 10, 14],
+  ['Định lí Thalès', 15, 17],
+  ['Dữ liệu và biểu đồ', 18, 20],
+  ['Phân thức đại số', 21, 24],
+  ['Phương trình bậc nhất và hàm số bậc nhất', 25, 29],
+  ['Mở đầu về tính xác suất của biến cố', 30, 32],
+  ['Tam giác đồng dạng', 33, 37],
+  ['Một số hình khối trong thực tiễn', 38, 39],
+];
+
+const lessons = [
+  ['Đơn thức','Thu gọn bằng cách nhân các hệ số và cộng số mũ của cùng một biến. Bậc của đơn thức khác 0 là tổng số mũ trong dạng thu gọn. Hai đơn thức khác 0 đồng dạng khi có cùng phần biến.','3x²y · (−2xy³) = −6x³y⁴, có bậc 3 + 4 = 7.'],
+  ['Đa thức','Đa thức là tổng các đơn thức. Sau khi gộp các hạng tử đồng dạng, bậc của đa thức khác 0 là bậc lớn nhất của các hạng tử có hệ số khác 0.','2x² + 3xy − 2x² + y = 3xy + y, có bậc 2.'],
+  ['Cộng và trừ đa thức','Bỏ ngoặc rồi gộp các hạng tử đồng dạng. Khi bỏ ngoặc có dấu trừ đứng trước, đổi dấu từng hạng tử trong ngoặc.','(3x² − x) − (x² + 2x) = 2x² − 3x.'],
+  ['Nhân đa thức','Nhân mỗi hạng tử của đa thức thứ nhất với từng hạng tử của đa thức thứ hai. Cộng các tích rồi thu gọn.','(x + 2)(x − 3) = x² − 3x + 2x − 6 = x² − x − 6.'],
+  ['Chia đa thức cho đơn thức','Khi mỗi hạng tử của đa thức chia hết cho đơn thức khác 0, chia từng hạng tử rồi cộng các kết quả.','(12x³y² − 8x²y) : (4xy) = 3x²y − 2x.'],
+  ['Hiệu hai bình phương và bình phương của tổng, hiệu','A² − B² = (A − B)(A + B). (A + B)² = A² + 2AB + B². (A − B)² = A² − 2AB + B².','(2x − 3)² = 4x² − 12x + 9.'],
+  ['Lập phương của tổng và hiệu','(A + B)³ = A³ + 3A²B + 3AB² + B³. (A − B)³ = A³ − 3A²B + 3AB² − B³.','(x − 2)³ = x³ − 6x² + 12x − 8.'],
+  ['Tổng và hiệu hai lập phương','A³ + B³ = (A + B)(A² − AB + B²). A³ − B³ = (A − B)(A² + AB + B²).','x³ + 27 = (x + 3)(x² − 3x + 9).'],
+  ['Phân tích đa thức thành nhân tử','Viết đa thức dưới dạng tích bằng cách đặt nhân tử chung, dùng hằng đẳng thức hoặc nhóm hạng tử. Nhiều bài cần phối hợp các cách này.','3x³ − 27x = 3x(x² − 9) = 3x(x − 3)(x + 3).'],
+  ['Tứ giác','Tổng bốn góc trong một tứ giác lồi bằng 360°. Có thể kẻ một đường chéo để chia hình thành hai tam giác.','Ba góc là 70°, 105°, 85°. Góc còn lại bằng 360° − 260° = 100°.'],
+  ['Hình thang cân','Hình thang cân có hai góc kề một đáy bằng nhau. Hai cạnh bên và hai đường chéo lần lượt bằng nhau. Hình thang có hai đường chéo bằng nhau là hình thang cân.','Nếu ∠A = 70°, AB ∥ CD thì ∠B = 70° và ∠C = ∠D = 110°.'],
+  ['Hình bình hành','Hình bình hành có hai cặp cạnh đối song song. Các cặp cạnh đối, góc đối bằng nhau. Hai đường chéo cắt nhau tại trung điểm của mỗi đường.','Nếu AC = 14 cm và O là giao điểm hai đường chéo thì AO = OC = 7 cm.'],
+  ['Hình chữ nhật','Hình chữ nhật có bốn góc vuông. Hai đường chéo bằng nhau và cắt nhau tại trung điểm của mỗi đường. Hình bình hành có một góc vuông là hình chữ nhật.','Nếu AC = 12 cm thì BD = 12 cm và OA = OB = 6 cm tại giao điểm O.'],
+  ['Hình thoi và hình vuông','Hình thoi có bốn cạnh bằng nhau. Hai đường chéo vuông góc, cắt nhau tại trung điểm mỗi đường và phân giác các góc. Hình vuông vừa là hình chữ nhật vừa là hình thoi.','Hình thoi có một góc vuông là hình vuông vì các góc đối bằng nhau, hai góc kề bù nhau.'],
+  ['Định lí Thalès trong tam giác','Trong tam giác ABC, D ∈ AB, E ∈ AC và DE ∥ BC thì AD/AB = AE/AC = DE/BC, và AD/DB = AE/EC khi D, E nằm trong hai cạnh. Định lí đảo cho phép chứng minh song song từ các tỉ số tương ứng.','Nếu AD = 4, AB = 10 và AC = 15 thì AE = 15 · 4/10 = 6.'],
+  ['Đường trung bình của tam giác','Đoạn nối trung điểm hai cạnh của tam giác song song với cạnh còn lại và bằng một nửa cạnh ấy.','Trong tam giác ABC, M và N là trung điểm AB và AC. Nếu BC = 14 cm thì MN = 7 cm.'],
+  ['Tính chất đường phân giác của tam giác','Nếu AD là phân giác trong của góc A của tam giác ABC, D ∈ BC thì BD/DC = AB/AC.','Nếu AB = 6, AC = 9 và BC = 20 thì BD : DC = 2 : 3. Suy ra BD = 8, DC = 12.'],
+  ['Thu thập và phân loại dữ liệu','Có thể thu thập dữ liệu bằng quan sát, khảo sát, đo đạc hoặc từ nguồn có sẵn. Dữ liệu định lượng biểu thị số lượng hoặc số đo. Dữ liệu định tính biểu thị nhóm hay đặc điểm.','Số quyển sách đọc là dữ liệu định lượng. Thể loại sách yêu thích là dữ liệu định tính.'],
+  ['Biểu diễn dữ liệu bằng bảng và biểu đồ','Bảng giúp tra giá trị cụ thể. Biểu đồ cột phù hợp để so sánh các nhóm, biểu đồ đoạn thẳng để theo dõi biến động theo thời gian, biểu đồ hình quạt tròn để biểu diễn tỉ lệ trong tổng thể.','12 trong 40 bạn chọn bóng đá. Phần tương ứng là 30%, có góc ở tâm bằng 108°.'],
+  ['Phân tích dữ liệu từ biểu đồ','Đọc tiêu đề, chú giải, đơn vị và thang đo trước khi so sánh. Phân biệt mức tăng tuyệt đối với tỉ lệ tăng so với giá trị ban đầu.','Từ 20 lên 25 bạn: tăng 5 bạn, tương đương 5/20 = 25%.'],
+  ['Phân thức đại số','Phân thức có dạng A/B với A, B là đa thức và B khác đa thức 0. Khi thay giá trị biến, cần B khác 0. Hai phân thức A/B và C/D bằng nhau nếu AD = BC.','(x + 1)/(x − 4) xác định khi x ≠ 4.'],
+  ['Tính chất cơ bản của phân thức','Có thể nhân cả tử và mẫu với cùng một đa thức khác 0 hoặc chia cho nhân tử chung để rút gọn. Khi tính giá trị biểu thức ban đầu, giữ điều kiện xác định ban đầu.','(x² − 4)/(x − 2) = x + 2 với x ≠ 2.'],
+  ['Cộng và trừ phân thức','Cùng mẫu thì giữ nguyên mẫu, cộng hoặc trừ tử. Khác mẫu thì quy đồng trước. Khi trừ, lưu ý dấu của toàn bộ tử đứng sau dấu trừ.','1/x + 1/(2x) = 2/(2x) + 1/(2x) = 3/(2x) với x ≠ 0.'],
+  ['Nhân và chia phân thức','Nhân tử với tử, mẫu với mẫu. Muốn chia cho một phân thức khác 0, nhân với phân thức nghịch đảo của nó.','(x/3) : (2x/9) = (x/3) · (9/2x) = 3/2 với x ≠ 0.'],
+  ['Phương trình bậc nhất một ẩn','Phương trình ax + b = 0 với a ≠ 0 có nghiệm duy nhất x = −b/a. Có thể cộng cùng một biểu thức vào hai vế hoặc nhân hai vế với cùng một số khác 0.','5x − 15 = 0 ⇒ 5x = 15 ⇒ x = 3.'],
+  ['Giải bài toán bằng cách lập phương trình','Chọn ẩn và điều kiện, biểu diễn các đại lượng, lập phương trình rồi giải, kiểm tra điều kiện và trả lời theo đơn vị.','Hai số có tổng 27, số lớn hơn số bé 5. Đặt số bé là x, ta có x + (x + 5) = 27. Hai số là 11 và 16.'],
+  ['Hàm số và đồ thị','Mỗi giá trị x thuộc tập xác định tương ứng với đúng một giá trị y thì y là hàm số của x. Đồ thị gồm các điểm (x; y) thỏa quan hệ đó.','Với y = x², nếu x = −3 thì y = 9. Điểm (−3; 9) nằm trên đồ thị.'],
+  ['Hàm số bậc nhất và đồ thị','Hàm số bậc nhất có dạng y = ax + b, a ≠ 0. Đồ thị là đường thẳng, có thể vẽ qua hai điểm phân biệt thỏa công thức.','Với y = 2x − 3, chọn hai điểm (0; −3) và (2; 1).'],
+  ['Hệ số góc của đường thẳng','Trong y = ax + b, hệ số góc là a. Hai đường thẳng dạng này song song khi cùng hệ số góc và khác tung độ gốc, cắt nhau khi hệ số góc khác nhau.','y = 3x + 1 và y = 3x − 2 song song vì cùng hệ số góc 3, tung độ gốc khác nhau.'],
+  ['Kết quả có thể và kết quả thuận lợi','Liệt kê mọi kết quả có thể của một phép thử. Một kết quả thuận lợi cho biến cố nếu nó làm biến cố đó xảy ra.','Gieo một xúc xắc, các kết quả thuận lợi cho biến cố số chấm lớn hơn 4 là 5 và 6.'],
+  ['Tính xác suất bằng tỉ số','Khi các kết quả có thể đồng khả năng, xác suất bằng số kết quả thuận lợi chia cho tổng số kết quả có thể.','Rút đều một thẻ từ 1 đến 8. Có hai số chia hết cho 3 là 3 và 6, nên xác suất là 2/8 = 1/4.'],
+  ['Xác suất thực nghiệm và xác suất của biến cố','Xác suất thực nghiệm là số lần biến cố xảy ra chia cho số lần thử. Khi lặp lại nhiều lần trong cùng điều kiện, tần suất thường gần xác suất của biến cố.','Một đồng xu được tung 80 lần, có 37 lần ngửa. Xác suất thực nghiệm của mặt ngửa là 37/80.'],
+  ['Hai tam giác đồng dạng','Hai tam giác đồng dạng có các góc tương ứng bằng nhau và các cạnh tương ứng tỉ lệ. Khi viết kí hiệu, giữ đúng thứ tự các đỉnh tương ứng.','Nếu ΔABC ∼ ΔDEF theo tỉ số 2 thì AB/DE = BC/EF = CA/FD = 2.'],
+  ['Ba trường hợp đồng dạng của hai tam giác','Có thể chứng minh theo cạnh–cạnh–cạnh, cạnh–góc–cạnh (hai cặp cạnh tỉ lệ và góc xen giữa bằng nhau), hoặc góc–góc.','Hai tam giác có ba cạnh lần lượt 3, 4, 5 và 6, 8, 10 nên đồng dạng theo cạnh–cạnh–cạnh.'],
+  ['Định lí Pythagore và ứng dụng','Trong tam giác vuông, bình phương cạnh huyền bằng tổng bình phương hai cạnh góc vuông. Định lí đảo giúp nhận biết tam giác vuông bằng độ dài ba cạnh.','Hai cạnh góc vuông dài 6 và 8 thì cạnh huyền dài √(36 + 64) = 10.'],
+  ['Đồng dạng của hai tam giác vuông','Hai tam giác vuông đồng dạng nếu có một cặp góc nhọn bằng nhau, hai cặp cạnh góc vuông tương ứng tỉ lệ, hoặc một cặp cạnh huyền và một cặp cạnh góc vuông tương ứng tỉ lệ.','Hai tam giác vuông có các cạnh góc vuông là 4, 6 và 6, 9 thì đồng dạng vì 4/6 = 6/9.'],
+  ['Hình đồng dạng','Hai hình đồng dạng có cùng hình dạng. Qua phép phóng to hoặc thu nhỏ theo tỉ số k > 0, mọi độ dài tương ứng nhân với k và góc tương ứng giữ nguyên.','Ảnh in rộng 12 cm, cao 8 cm. Phóng to theo tỉ số 1,5 được ảnh rộng 18 cm, cao 12 cm.'],
+  ['Hình chóp tam giác đều','Đáy là tam giác đều, các mặt bên là những tam giác cân bằng nhau chung đỉnh. Gọi p là nửa chu vi đáy, d là trung đoạn và h là chiều cao, ta có Sxq = p·d và V = Sđáy·h/3.','Nếu cạnh đáy là 6 cm và trung đoạn là 5 cm thì Sxq = (3·6/2)·5 = 45 cm².'],
+  ['Hình chóp tứ giác đều','Đáy là hình vuông, các mặt bên là bốn tam giác cân bằng nhau chung đỉnh. Trung đoạn là đường cao của mặt bên từ đỉnh chóp. Sxq = p·d và V = Sđáy·h/3.','Đáy vuông cạnh 6 cm, chiều cao 8 cm thì V = 36·8/3 = 96 cm³.'],
+];
+
+export const curriculum = chapters.map(([title, start, end], index) => ({
+  id: index + 1,
+  volume: index < 5 ? 1 : 2,
+  title,
+  lessons: lessons.slice(start - 1, end).map(([title, summary, example], offset) => ({
+    id: start + offset, title, summary, example,
+  })),
+}));
+===== HẾT TỆP curriculum.mjs =====
+
+===== TỆP questions.mjs =====
+// Mỗi dòng: bài | câu hỏi | đáp án đúng | ba phương án nhiễu | giải thích.
+const bank = `
+1|Bậc của −5x²y³ là bao nhiêu?|5|−5|6|3|Cộng các số mũ 2 + 3 = 5.
+1|Đơn thức nào đồng dạng với 7x²y?|−3x²y|−3xy²|7x²|7xy|Hai đơn thức có cùng phần biến x²y.
+2|Thu gọn 2x² + 5x − 2x² − 3x.|2x|8x|4x² + 2x|−2x|Hai hạng tử bậc hai triệt tiêu; 5x − 3x = 2x.
+2|Bậc của 3x²y − xy + 2 là bao nhiêu?|3|2|4|1|Hạng tử 3x²y có bậc 2 + 1 = 3, cao nhất.
+3|Tính (2x² + x − 1) + (x² − 4x + 3).|3x² − 3x + 2|3x² + 5x + 2|x² − 3x + 2|3x² − 3x − 4|Cộng hệ số của các hạng tử cùng bậc.
+3|Tính (4x − 1) − (x + 2).|3x − 3|3x + 1|5x + 1|5x − 3|Đổi dấu cả x và 2 trong ngoặc thứ hai.
+4|Khai triển (x + 3)(x + 2).|x² + 5x + 6|x² + 6|x² + 6x + 5|x² + x + 6|Hai tích chéo 2x và 3x cộng lại thành 5x.
+4|Tính −2x(3x − 4y).|−6x² + 8xy|−6x² − 8xy|6x² + 8xy|−6x + 8y|Nhân −2x với từng hạng tử; tích hai số âm có dấu dương.
+5|Tính (15x³ − 10x²) : (5x).|3x² − 2x|3x³ − 2x²|3x² − 2|3x − 2x²|Chia từng hệ số cho 5 và giảm số mũ của x đi 1.
+5|Tính 18x³y² : (−6xy).|−3x²y|3x²y|−3xy|−3x²y²|18 : (−6) = −3; số mũ tương ứng còn 2 và 1.
+6|Khai triển (x − 5)².|x² − 10x + 25|x² − 25|x² + 10x + 25|x² − 5x + 25|Hạng tử giữa bằng −2·x·5.
+6|Phân tích 9x² − 16.|(3x − 4)(3x + 4)|(9x − 4)(x + 4)|(3x − 4)²|(3x + 4)²|Đây là hiệu của (3x)² và 4².
+6|Tính nhanh 48² − 52².|−400|400|−16|−4|Áp dụng hiệu hai bình phương: (48 − 52)(48 + 52) = −4·100.
+7|Hệ số của x² trong (x + 3)³ là bao nhiêu?|9|3|27|6|Hạng tử x² là 3·x²·3 = 9x².
+7|Khai triển (x − 1)³.|x³ − 3x² + 3x − 1|x³ − 1|x³ − 3x² − 3x − 1|x³ + 3x² + 3x − 1|Dùng lập phương của hiệu, các dấu lần lượt là +, −, +, −.
+8|Phân tích x³ − 8.|(x − 2)(x² + 2x + 4)|(x − 2)(x² − 2x + 4)|(x + 2)(x² − 2x + 4)|(x − 2)³|8 = 2³; áp dụng công thức hiệu hai lập phương.
+8|Phân tích a³ + 1.|(a + 1)(a² − a + 1)|(a + 1)(a² + a + 1)|(a − 1)(a² + a + 1)|(a + 1)³|Dùng công thức tổng hai lập phương với B = 1.
+9|Phân tích 5x² − 15x.|5x(x − 3)|5x(x + 3)|5(x − 3)|x(5x − 3)|Đặt nhân tử chung 5x.
+9|Phân tích hoàn toàn x³ − 4x.|x(x − 2)(x + 2)|x(x − 2)²|x(x² + 4)|(x − 2)(x + 2)|Đặt x rồi phân tích x² − 4 thành hiệu hai bình phương.
+9|Tập nghiệm của x² − 6x + 9 = 0 là gì?|{3}|{−3}|{0; 3}|{−3; 3}|Vế trái bằng (x − 3)², nên x = 3.
+10|Tổng bốn góc trong một tứ giác lồi là bao nhiêu?|360°|180°|270°|540°|Một đường chéo chia tứ giác lồi thành hai tam giác.
+10|Tứ giác có ba góc 92°, 88° và 105°. Góc còn lại bằng bao nhiêu?|75°|65°|85°|95°|Lấy 360° − (92° + 88° + 105°) = 75°.
+11|Trong hình thang cân ABCD có AB ∥ CD và góc A là 65°, góc B bằng bao nhiêu?|65°|115°|90°|130°|Hai góc kề đáy AB bằng nhau.
+11|AC = 13 cm trong hình thang cân ABCD. BD dài bao nhiêu?|13 cm|6,5 cm|26 cm|9 cm|Hai đường chéo của hình thang cân bằng nhau.
+12|O là giao điểm hai đường chéo của hình bình hành ABCD. Nếu BO = 4 cm thì BD bằng bao nhiêu?|8 cm|4 cm|2 cm|12 cm|O là trung điểm BD nên BD = 2BO.
+12|Góc A của hình bình hành ABCD bằng 72°. Góc D bằng bao nhiêu?|108°|72°|36°|144°|Hai góc kề của hình bình hành bù nhau.
+13|Một hình bình hành có thêm điều kiện nào đủ để là hình chữ nhật?|Một góc vuông|Hai đường chéo vuông góc|Hai cạnh kề bằng nhau|Hai cạnh đối bằng nhau|Góc đối bằng nhau và hai góc kề bù nhau, nên cả bốn góc đều vuông.
+13|Hai đường chéo hình chữ nhật ABCD cắt nhau tại O. Nếu OA = 7 cm thì BD bằng bao nhiêu?|14 cm|7 cm|3,5 cm|21 cm|AC = 2OA = 14 cm và BD = AC.
+14|Hai đường chéo của hình thoi tạo với nhau góc bao nhiêu?|90°|45°|60°|120°|Hai đường chéo của hình thoi vuông góc.
+14|Hình chữ nhật có hai cạnh kề bằng nhau là hình gì?|Hình vuông|Hình thang cân không có góc vuông|Tam giác đều|Ngũ giác đều|Có bốn góc vuông và bốn cạnh bằng nhau.
+15|Trong ΔABC, D ∈ AB, E ∈ AC và DE ∥ BC. AD = 3, AB = 9, AC = 12. Tìm AE.|4|3|6|9|AE = AC · AD/AB = 12·3/9 = 4.
+15|Trong ΔABC, DE ∥ BC, D ∈ AB, E ∈ AC. AD = 3, DB = 2, AE = 6. Tìm EC.|4|3|6|9|AD/DB = AE/EC, nên EC = 6·2/3 = 4.
+15|D ∈ AB, E ∈ AC, AD = 2, DB = 4, AE = 3, EC = 6. Suy ra điều gì?|DE ∥ BC|DE ⟂ BC|D là trung điểm AB|E là trung điểm AC|AD/DB = AE/EC = 1/2 nên DE ∥ BC theo định lí đảo.
+15|DE ∥ BC, D ∈ AB, E ∈ AC. Biết AD = 6, AB = 10, BC = 15. Tìm DE.|9|6|10|12|Hệ quả Thalès cho DE/BC = AD/AB = 3/5.
+16|M và N là trung điểm của AB và AC trong ΔABC. BC = 18 cm. Tìm MN.|9 cm|18 cm|36 cm|6 cm|Đường trung bình MN bằng nửa cạnh BC.
+16|M và N là trung điểm AB và AC. MN = 6,5 cm. Tìm BC.|13 cm|6,5 cm|3,25 cm|19,5 cm|BC = 2MN.
+16|M là trung điểm AB. Đường qua M song song BC cắt AC tại N. Biết AC = 10 cm. Tìm AN.|5 cm|4 cm|6 cm|10 cm|AN/AC = AM/AB = 1/2, nên AN = 5 cm.
+17|AD phân giác góc A, D nằm trên BC. AB = 8 và AC = 12. Tỉ số BD/DC là gì?|2/3|3/2|1/2|4/3|BD/DC = AB/AC = 8/12 = 2/3.
+17|AD phân giác góc A. AB : AC = 2 : 3 và BC = 25. Tính BD.|10|15|12,5|5|BD chiếm 2 trong 5 phần bằng nhau của BC.
+17|AD phân giác góc A. AB = 9, AC = 12, BD = 6. Tính DC.|8|4,5|9|12|DC = BD·AC/AB = 6·12/9 = 8.
+18|Giá trị nào là dữ liệu định lượng?|Chiều cao học sinh|Màu áo yêu thích|Tên lớp|Môn thể thao yêu thích|Chiều cao là số đo.
+18|Dữ liệu nào là dữ liệu định tính?|Loại nhạc yêu thích|Số bài hát đã nghe|Thời lượng nghe nhạc|Số học sinh tham gia|Loại nhạc là một nhóm phân loại.
+18|Muốn biết món ăn yêu thích của cả lớp, nên hỏi nhóm nào?|Tất cả học sinh trong lớp|Chỉ các bạn ở bàn đầu|Chỉ bạn lớp trưởng|Chỉ các bạn thích món A|Hỏi cả lớp giúp bao quát đầy đủ đối tượng cần khảo sát.
+19|Biểu diễn tỉ lệ bốn nhóm trong một tổng thể, nên chọn loại nào?|Hình quạt tròn|Đoạn thẳng|Sơ đồ cây|Trục số|Mỗi hình quạt biểu diễn phần của nhóm trong tổng thể.
+19|Theo dõi nhiệt độ từng ngày trong tuần, biểu đồ nào thể hiện xu hướng rõ?|Đoạn thẳng|Hình quạt tròn|Sơ đồ cây|Bản đồ|Các điểm nối theo thứ tự thời gian làm rõ xu hướng.
+19|Một nhóm chiếm 25% tổng thể. Góc ở tâm của hình quạt tương ứng bằng bao nhiêu?|90°|25°|45°|120°|25% · 360° = 90°.
+20|Số lượt mượn sách từ 40 lên 50. Tăng bao nhiêu phần trăm?|25%|20%|10%|50%|Lấy mức tăng chia cho số ban đầu: (50 − 40)/40 = 25%.
+20|Ba cột biểu diễn 12, 18, 15 lượt. Chênh lệch lớn nhất là bao nhiêu?|6|3|15|30|Giá trị lớn nhất trừ nhỏ nhất: 18 − 12 = 6.
+20|Trục dọc ghi đơn vị nghìn đồng. Cột đạt mức 27 biểu diễn bao nhiêu tiền?|27 000 đồng|270 đồng|2 700 đồng|27 đồng|27 nghìn đồng bằng 27 000 đồng.
+20|Số lượt đọc theo ba tháng là 16, 24, 20. Trung bình mỗi tháng bao nhiêu lượt?|20|24|18|22|Cộng ba giá trị được 60 rồi chia 3.
+21|Điều kiện xác định của (x + 3)/(x − 5) là gì?|x ≠ 5|x ≠ −3|x ≠ 0|x = 5|Mẫu x − 5 phải khác 0.
+21|Phân thức nào bằng 2x/3?|6x/9|2x/9|6x/3|2/(3x)|Nhân cả tử và mẫu của 2x/3 với 3.
+21|Tính (x + 2)/(x − 1) tại x = 3.|5/2|3/2|1/2|5/4|Thay x = 3: tử bằng 5, mẫu bằng 2.
+22|Rút gọn (x² − 9)/(x − 3) với x ≠ 3.|x + 3|x − 3|x² + 3|1|Tử số bằng (x − 3)(x + 3).
+22|Rút gọn 6x²y/(9xy) với xy ≠ 0.|2x/3|2xy/3|2/3|3x/2|Chia cả tử và mẫu cho 3xy.
+23|Tính 2/x + 3/(2x), x ≠ 0.|7/(2x)|5/(2x)|5/(3x)|7/x|Đổi 2/x thành 4/(2x) rồi cộng tử.
+23|Tính (3x + 1)/(x − 2) − (x + 4)/(x − 2) với x ≠ 2.|(2x − 3)/(x − 2)|(2x + 5)/(x − 2)|(4x + 5)/(x − 2)|2x − 3|Giữ mẫu, tử mới là 3x + 1 − x − 4.
+24|Tính (3x/5)·(10/(9x)), x ≠ 0.|2/3|3/2|2x/3|6/5|Nhân rồi rút gọn 30x/(45x).
+24|Tính (x/4) : (x/6), x ≠ 0.|3/2|2/3|x²/24|1/24|Nhân x/4 với 6/x.
+24|Điều kiện xác định của (x/3) : ((x − 1)/2) là gì?|x ≠ 1|x ≠ 0|x ≠ 2|x ≠ 3|Phân thức đứng sau dấu chia phải khác 0.
+25|Giải 3x − 12 = 0.|x = 4|x = −4|x = 9|x = 36|Từ 3x = 12, chia hai vế cho 3.
+25|Giải 2(x − 3) = x + 4.|x = 10|x = 2|x = −10|x = 6|Khai triển: 2x − 6 = x + 4, suy ra x = 10.
+26|Hai số có tổng 45, số lớn hơn số bé 9. Số bé là bao nhiêu?|18|27|36|9|Gọi số bé là x: x + x + 9 = 45, nên x = 18.
+26|Chiều dài hơn chiều rộng 4 m. Chu vi hình chữ nhật là 40 m. Tìm chiều rộng.|8 m|12 m|16 m|18 m|Nửa chu vi là 20 m. Gọi chiều rộng x, ta có x + x + 4 = 20.
+27|Với y = 4x − 3, điểm nào nằm trên đồ thị?| (2; 5)|(2; 8)|(0; 3)|(1; 4)|Tại x = 2, ta có y = 4·2 − 3 = 5.
+27|Với f(x) = x² + 2, tính f(−3).|11|−7|8|−11|(−3)² + 2 = 9 + 2.
+28|Hàm số nào là hàm số bậc nhất?|y = −2x + 5|y = x² + 2|y = 5|y = 3/x|Hệ số của x là −2, khác 0.
+28|Đồ thị y = 2x − 6 cắt trục hoành tại điểm nào?|(3; 0)|(0; −6)|(−3; 0)|(0; 3)|Trên trục hoành, y = 0. Giải 2x − 6 = 0 được x = 3.
+29|Hệ số góc của y = −4x + 3 là gì?|−4|3|4|−3|Hệ số đứng trước x là −4.
+29|Đường thẳng nào song song với y = 2x + 1?|y = 2x − 5|y = −2x + 1|y = x + 2|y = 2x + 1|Cùng hệ số góc 2 và khác tung độ gốc.
+30|Xúc xắc có 6 mặt. Mặt nào thuận lợi cho biến cố số chấm lớn hơn 4?|5 và 6|4, 5 và 6|1, 2 và 3|2, 4 và 6|Điều kiện lớn hơn 4 chỉ nhận 5 và 6.
+30|Lấy một thẻ từ các thẻ ghi số 1 đến 9. Có bao nhiêu kết quả có thể theo số trên thẻ?|9|8|10|1|Mỗi số từ 1 đến 9 là một kết quả.
+30|Tung hai đồng xu, phân biệt xu thứ nhất và xu thứ hai. Có bao nhiêu khả năng về mặt xuất hiện?|4|2|3|6|Bốn khả năng là NN, NS, SN, SS với N là ngửa, S là sấp.
+31|Gieo một xúc xắc cân đối. Xác suất được số chấm chẵn là bao nhiêu?|1/2|1/3|1/6|2/3|Có 3 mặt chẵn trong 6 mặt đồng khả năng.
+31|Bốc đều một thẻ từ 1 đến 10. Xác suất thẻ chia hết cho 4 là bao nhiêu?|1/5|2/5|1/4|1/10|Chỉ có 4 và 8, nên xác suất là 2/10 = 1/5.
+31|Túi có 3 bi đỏ và 5 bi xanh cùng loại. Lấy ngẫu nhiên một bi. Xác suất lấy bi xanh là bao nhiêu?|5/8|3/8|3/5|1/5|Có 5 viên xanh trong tổng số 8 viên.
+32|Tung 60 lần, được 27 lần ngửa. Xác suất thực nghiệm của ngửa là bao nhiêu?|45%|27%|55%|50%|27/60 = 0,45 = 45%.
+32|Thử 100 lần, một biến cố xảy ra 36 lần. Tần suất của biến cố là gì?|0,36|0,64|3,6|0,036|Chia số lần xảy ra 36 cho số lần thử 100.
+32|Một đội ném trúng 18 trong 30 lượt. Tần suất ném trượt là gì?|40%|60%|18%|12%|Có 12 lượt trượt, nên tần suất là 12/30 = 40%.
+32|Với đồng xu cân đối, nhận xét nào phù hợp khi tăng mạnh số lần tung?|Tần suất ngửa thường gần 1/2|Tần suất ngửa bắt buộc bằng 1/2|Tần suất ngửa luôn bằng 1|Số lần ngửa luôn bằng 0|Tần suất có xu hướng gần xác suất chứ không nhất thiết bằng đúng.
+33|Nếu ΔABC ∼ ΔMNP, góc B tương ứng với góc nào?|Góc N|Góc M|Góc P|Góc A|B và N đứng ở vị trí thứ hai.
+33|ΔABC ∼ ΔDEF và AB/DE = 3/2. Nếu EF = 8 thì BC bằng bao nhiêu?|12|6|8|10|BC/EF = 3/2, nên BC = 12.
+34|Hai tam giác có ba cạnh lần lượt 4, 6, 8 và 6, 9, 12. Đồng dạng theo trường hợp nào?|Cạnh–cạnh–cạnh|Góc–góc|Cạnh–góc–cạnh|Không đồng dạng|Ba tỉ số cạnh tương ứng đều bằng 2/3.
+34|Hai tam giác có hai cặp góc tương ứng bằng nhau. Dùng trường hợp nào?|Góc–góc|Cạnh–cạnh–cạnh|Cạnh–góc–cạnh|Không đủ dữ kiện|Hai cặp góc bằng nhau đủ kết luận đồng dạng.
+35|Hai cạnh góc vuông dài 9 cm và 12 cm. Cạnh huyền dài bao nhiêu?|15 cm|21 cm|13 cm|18 cm|Cạnh huyền bằng √(81 + 144) = 15 cm.
+35|Bộ độ dài nào tạo thành tam giác vuông?|5, 12, 13|4, 5, 6|5, 6, 7|6, 8, 11|5² + 12² = 13², áp dụng định lí Pythagore đảo.
+36|Hai tam giác vuông có một cặp góc nhọn cùng 38°. Kết luận nào đúng?|Hai tam giác đồng dạng|Hai tam giác nhất thiết bằng nhau|Hai tam giác không đồng dạng|Hai tam giác đều|Có một cặp góc vuông và một cặp góc nhọn tương ứng bằng nhau.
+36|Hai tam giác vuông có cạnh góc vuông lần lượt 3, 7 và 6, 14. Tỉ số đồng dạng từ tam giác thứ nhất sang tam giác thứ hai là bao nhiêu (lấy cạnh hình một chia cạnh hình hai)?|1/2|2|3/7|1|3/6 = 7/14 = 1/2.
+37|Một đoạn dài 8 cm được phóng to theo tỉ số 1,5. Đoạn mới dài bao nhiêu?|12 cm|10 cm|9,5 cm|16 cm|Độ dài mới bằng 8·1,5 = 12.
+37|Ảnh gốc 18 cm × 12 cm. Ảnh nào đồng dạng với ảnh gốc?|12 cm × 8 cm|12 cm × 9 cm|10 cm × 8 cm|20 cm × 12 cm|18/12 = 12/8 = 3/2.
+38|Đáy của hình chóp tam giác đều là hình gì?|Tam giác đều|Hình vuông|Tam giác vuông|Hình thang cân|Ba cạnh của đáy bằng nhau.
+38|Hình chóp tam giác đều có bao nhiêu mặt bên?|3|2|4|6|Mỗi cạnh đáy ứng với một mặt bên.
+38|Cạnh đáy 8 cm, trung đoạn 5 cm. Diện tích xung quanh hình chóp tam giác đều bằng bao nhiêu?|60 cm²|40 cm²|120 cm²|30 cm²|Nửa chu vi đáy là 12 cm, nhân trung đoạn được 60 cm².
+38|Diện tích đáy 24 cm² và chiều cao 9 cm. Thể tích hình chóp tam giác đều bằng bao nhiêu?|72 cm³|216 cm³|108 cm³|33 cm³|V = 24·9/3 = 72 cm³.
+38|Diện tích xung quanh 45 cm², nửa chu vi đáy 9 cm. Trung đoạn dài bao nhiêu?|5 cm|4 cm|9 cm|15 cm|d = Sxq/p = 45/9 = 5 cm.
+39|Hình chóp tứ giác đều có bao nhiêu mặt, tính cả đáy?|5|4|6|8|Bốn mặt tam giác bên và một đáy hình vuông.
+39|Cạnh đáy 6 cm, trung đoạn 5 cm. Diện tích xung quanh bằng bao nhiêu?|60 cm²|30 cm²|120 cm²|36 cm²|Nửa chu vi đáy bằng 12 cm. Sxq = 12·5 = 60 cm².
+39|Cạnh đáy 9 cm và chiều cao 4 cm. Thể tích bằng bao nhiêu?|108 cm³|324 cm³|36 cm³|144 cm³|Đáy vuông có diện tích 81 cm². V = 81·4/3.
+39|Đáy vuông có cạnh 8 cm. Diện tích xung quanh 96 cm². Trung đoạn dài bao nhiêu?|6 cm|3 cm|8 cm|12 cm|Nửa chu vi đáy là 16 cm. Trung đoạn bằng 96/16.
+39|Thể tích 100 cm³ và đáy vuông cạnh 5 cm. Chiều cao bằng bao nhiêu?|12 cm|4 cm|8 cm|20 cm|h = 3V/Sđáy = 300/25 = 12 cm.
+`;
+
+export const questions = bank.trim().split('\n').map((line, index) => {
+  const [lesson, prompt, correct, first, second, third, explanation] = line.split('|').map(part => part.trim());
+  return { id: index + 1, lesson: Number(lesson), prompt, correct, options: [correct, first, second, third], explanation };
+});
+===== HẾT TỆP questions.mjs =====
+
+===== TỆP public/index.html =====
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f7ff">
+  <title>Góc Toán 8</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap top-inner">
+    <div class="brand"><span class="mark" aria-hidden="true">π</span> Góc Toán 8</div>
+    <span class="series">Kết nối tri thức</span>
+  </div></header>
+  <main class="wrap">
+    <section class="hero" aria-labelledby="hero-title"><div>
+      <p class="volumes">Tập 1 &amp; Tập 2</p>
+      <h1 id="hero-title">Cùng học Toán 8</h1>
+      <p>Khám phá bài mới, thử sức với câu hỏi và xem lại từng bước giải.</p>
+    </div><div class="art" aria-hidden="true"><span>△</span><b>√</b><i>✦</i><em>x²</em></div></section>
+
+    <nav class="tabs" aria-label="Mục học tập">
+      <button type="button" data-pane="lesson" aria-current="page"><span aria-hidden="true">▤</span>Bài mới</button>
+      <button type="button" data-pane="ask"><span aria-hidden="true">✦</span>Hỏi trợ lý</button>
+      <button type="button" data-pane="quiz"><span aria-hidden="true">✓</span>Ôn luyện</button>
+      <button type="button" data-pane="notes"><span aria-hidden="true">?</span>Câu hỏi mang lên lớp</button>
+    </nav>
+
+    <p id="boot" role="status">Đang mở nội dung học…</p>
+    <section id="picker" class="card picker" hidden aria-label="Chọn nội dung học">
+      <label>Tập<select id="volume"></select></label>
+      <label>Chương<select id="chapter"></select></label>
+      <label id="lesson-label">Bài học<select id="lesson-select"></select></label>
+    </section>
+
+    <section id="lesson" class="card panel" hidden aria-labelledby="lesson-title">
+      <h2 id="lesson-title"></h2>
+      <div class="lesson-block"><h3>Kiến thức trọng tâm</h3><p id="summary"></p></div>
+      <div class="lesson-block example"><h3>Ví dụ có lời giải</h3><p id="example"></p></div>
+      <div id="simulation" class="lesson-block simulation" hidden>
+        <h3 id="sim-title"></h3>
+        <canvas id="diagram" width="660" height="360" aria-label="Sơ đồ hình học tương tác"></canvas>
+        <label id="sim-control-label"><span id="sim-label"></span><input id="sim-control" type="range"></label>
+        <p id="sim-values"></p>
+      </div>
+      <div class="actions"><button type="button" class="primary" data-jump="quiz">Ôn chương này</button><button type="button" class="secondary" data-jump="ask">Hỏi về bài này</button></div>
+    </section>
+
+    <section id="ask" class="card panel" hidden aria-labelledby="ask-title">
+      <h2 id="ask-title">Hỏi trợ lý</h2>
+      <p id="ask-context" class="context"></p>
+      <form id="ask-form">
+        <label>Câu hỏi của em<textarea id="ask-input" required minlength="5" maxlength="1200" placeholder="Ví dụ: Em nên bắt đầu từ đâu để chứng minh hai tam giác đồng dạng?"></textarea></label>
+        <p class="muted">Chỉ nhập nội dung bài Toán. Tránh ghi họ tên, số điện thoại hoặc thông tin cá nhân.</p>
+        <button class="primary" type="submit">Nhận gợi ý</button>
+      </form>
+      <div id="ai-output" class="answer" role="status" hidden></div>
+      <button id="ask-to-note" class="secondary" type="button" hidden>Lưu câu hỏi mang lên lớp</button>
+    </section>
+
+    <section id="quiz" class="card panel" hidden aria-labelledby="quiz-title">
+      <h2 id="quiz-title">Ôn luyện 10 câu</h2>
+      <p id="quiz-context" class="context"></p>
+      <p>Mỗi câu đúng được 1 điểm. Điểm và chi tiết từng câu sẽ được gửi đến giáo viên theo mã học sinh và lớp.</p>
+      <form id="quiz-start">
+        <div class="identity">
+          <label>Mã học sinh<input name="student" required maxlength="40" placeholder="Ví dụ: HS08-15" autocomplete="off"></label>
+          <label>Lớp<input name="className" required maxlength="40" placeholder="Ví dụ: 8A4" autocomplete="off"></label>
+        </div>
+        <button type="submit" class="primary">Bắt đầu làm bài</button>
+      </form>
+      <p id="quiz-message" role="status"></p>
+      <form id="quiz-form" hidden>
+        <div class="meter"><label for="progress">Đã trả lời <span id="progress-label">0/10</span></label><progress id="progress" value="0" max="10"></progress></div>
+        <div id="question-list"></div>
+        <button class="primary" type="submit">Nộp bài và xem điểm</button>
+      </form>
+      <div id="result" hidden tabindex="-1"></div>
+      <div id="delivery" hidden aria-live="polite"></div>
+    </section>
+
+    <section id="notes" class="card panel" hidden aria-labelledby="notes-title">
+      <h2 id="notes-title">Câu hỏi mang lên lớp</h2>
+      <p>Ghi lại điều em muốn hỏi giáo viên. Danh sách được lưu trong trình duyệt này.</p>
+      <p id="note-context" class="context"></p>
+      <form id="note-form">
+        <label>Điều em muốn hỏi<textarea maxlength="1200" required id="note-input" placeholder="Em chưa rõ tại sao…"></textarea></label>
+        <button class="primary" type="submit">Lưu câu hỏi</button>
+      </form>
+      <p id="notes-message" role="status"></p>
+      <div id="note-list"></div>
+    </section>
+  </main>
+</body>
+</html>
+===== HẾT TỆP public/index.html =====
+
+===== TỆP public/style.css =====
+:root {
+  color-scheme: light;
+  --ink: #201d3d;
+  --muted: #59536c;
+  --purple: #4c34ba;
+  --light: #eee9ff;
+  --mint: #dcf8e9;
+  --line: #ded9ec;
+  font: 16px/1.55 system-ui, Arial, sans-serif;
+  color: var(--ink);
+  background: #f8f7ff;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; min-width: 280px; }
+[hidden] { display: none !important; }
+.wrap { max-width: 1060px; padding: 0 24px; margin: 0 auto; }
+.top { background: white; border-bottom: 1px solid var(--line); }
+.top-inner { display: flex; align-items: center; justify-content: space-between; min-height: 65px; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 850; font-size: 1.25rem; }
+.mark { background: var(--purple); color: white; border-radius: 12px; padding: 1px 11px; font-size: 1.4em; }
+.series, .muted { color: var(--muted); font-size: .91rem; }
+.hero { margin: 26px 0 18px; min-height: 235px; display: flex; align-items: center; justify-content: space-between; gap: 16px; overflow: hidden;
+  border-radius: 28px; padding: 30px 38px; color: white; background: linear-gradient(110deg, #392592, #5438be 68%, #7050db); }
+.hero h1 { font-size: clamp(2rem, 5vw, 3.55rem); letter-spacing: -.055em; line-height: 1.12; margin: 7px 0 11px; }
+.hero p { margin: 0; max-width: 470px; }
+.volumes { color: #dcd1ff; font-weight: 700; }
+.art { flex: 0 0 250px; height: 165px; position: relative; margin: 0 30px; }
+.art span, .art b, .art em { position: absolute; display: grid; place-items: center; line-height: 1; border-radius: 27px; font-weight: 800; font-style: normal; }
+.art span { height: 132px; width: 132px; transform: rotate(-15deg); background: #caffdd; color: #23335c; font-size: 94px; left: 16px; top: 10px; }
+.art b { height: 92px; width: 92px; transform: rotate(14deg); background: #ffda8d; color: #402576; font-size: 67px; bottom: 4px; right: 21px; }
+.art em { background: #e9deff; color: #4c34ba; font-size: 26px; width: 65px; height: 49px; top: 1px; right: 10px; transform: rotate(12deg); }
+.art i { position: absolute; color: #fff3b7; right: -13px; top: 65px; font-style: normal; font-size: 23px; }
+.tabs { display: grid; grid-template-columns: 1fr 1fr 1fr 1.45fr; gap: 8px; margin: 0 0 18px; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; min-height: 44px; border-radius: 13px; font-weight: 690; border: 1px solid transparent; padding: 9px 15px; }
+button:disabled, select:disabled { cursor: wait; opacity: .7; }
+.tabs button { background: white; border-color: var(--line); text-align: left; }
+.tabs button[aria-current] { background: var(--light); border-color: #b7a7ff; color: #392592; }
+.tabs span { display: inline-grid; width: 25px; margin-right: 6px; color: var(--purple); font-weight: 850; }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 22px; padding: clamp(17px, 3vw, 30px); }
+.picker { display: grid; gap: 12px; grid-template-columns: 115px 1fr 1.15fr; margin: 0 0 16px; }
+.picker:has(#lesson-label[hidden]) { grid-template-columns: 115px 1fr; }
+.panel { margin: 0 0 28px; }
+label { display: grid; gap: 7px; font-weight: 650; min-width: 0; }
+input:not([type=radio]), textarea, select { width: 100%; min-width: 0; min-height: 44px; border: 1px solid #bdb5cf; border-radius: 10px; padding: 8px 10px; background-color: #fff; }
+textarea { min-height: 105px; resize: vertical; margin-bottom: 10px; }
+:focus-visible { outline: 3px solid #825dfa; outline-offset: 3px; }
+h2, h3 { margin: 0 0 8px; line-height: 1.25; }
+h2 { font-size: clamp(1.35rem, 3vw, 2rem); }
+p { margin: 0 0 12px; overflow-wrap: anywhere; }
+.lesson-block, .answer, .note, .review, .send-item { padding: 16px 19px; background: #f2eeff; border-radius: 15px; margin: 15px 0; overflow-wrap: anywhere; }
+.lesson-block p:last-child, .answer p:last-child, .note p:last-child { margin-bottom: 0; }
+.example { background: var(--mint); }
+.context { font-weight: 700; color: var(--purple); }
+.simulation { background: #e9f1ff; }
+.simulation canvas { display: block; width: min(100%, 540px); height: auto; margin: 0 auto; }
+.simulation input { accent-color: var(--purple); padding: 0; }
+.actions, .identity { display: flex; gap: 10px; flex-wrap: wrap; }
+.identity { margin: 12px 0; }
+.identity label { flex: 1 1 155px; }
+.primary { color: white; background: var(--purple); }
+.secondary { background: #fff; color: #392592; border-color: #bdb5cf; }
+.primary:hover { background: #392592; }
+.secondary:hover { background: var(--light); }
+.answer { white-space: pre-wrap; }
+.meter { display: grid; gap: 6px; margin: 14px 0; }
+progress { width: 100%; height: 14px; accent-color: var(--purple); }
+fieldset { border: 1px solid var(--line); margin: 0 0 16px; border-radius: 14px; padding: 10px 12px 12px; min-width: 0; }
+legend { font-weight: 700; max-width: 100%; padding: 0 4px; }
+.option { display: flex; align-items: center; gap: 8px; padding: 8px; min-height: 44px; border-radius: 10px; cursor: pointer; font-weight: 500; }
+.option:has(:checked) { background: var(--light); }
+.option input { accent-color: var(--purple); }
+.score { display: inline-block; color: #fff; background: var(--purple); padding: 7px 14px; border-radius: 12px; margin: 10px 0; }
+.review { background: #fff3df; }
+.review.correct { background: var(--mint); }
+.review p, .send-item p { margin-bottom: 6px; }
+.error { color: #9b233b; font-weight: 650; }
+.note p { white-space: pre-wrap; }
+.note button { margin: 8px 6px 0 0; }
+@media (max-width: 710px) {
+  .wrap { padding: 0 14px; }
+  .hero { padding: 22px; min-height: 170px; border-radius: 20px; margin-top: 16px; }
+  .art { transform: scale(.66); transform-origin: right center; margin: 0; flex-basis: 170px; }
+  .tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tabs button { padding: 8px 10px; }
+  .picker, .picker:has(#lesson-label[hidden]) { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 490px) { .art { display: none; } .top-inner { min-height: 56px; } }
+===== HẾT TỆP public/style.css =====
+
+===== TỆP public/app.js =====
+const $ = id => document.getElementById(id);
+const all = selector => [...document.querySelectorAll(selector)];
+const paneNames = ['lesson', 'ask', 'quiz', 'notes'];
+const state = { pane: 'lesson', chapter: 1, lesson: 1, quizzes: new Map(), notes: [], pending: [], notices: new Map(), sending: new Set(), askVersion: 0 };
+const fieldPattern = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u;
+const number = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 2 });
+const currentChapter = () => state.curriculum.find(chapter => chapter.id === state.chapter);
+const currentLesson = () => currentChapter().lessons.find(lesson => lesson.id === state.lesson);
+
+function element(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+function button(text, handler, className = 'secondary') {
+  const item = element('button', text, className);
+  item.type = 'button';
+  item.addEventListener('click', handler);
+  return item;
+}
+function restore(storage, key) {
+  try {
+    const value = JSON.parse(storage.getItem(key));
+    return Array.isArray(value) ? value : [];
+  } catch { return []; }
+}
+function persist(storage, key, value) {
+  try { storage.setItem(key, JSON.stringify(value)); return true; }
+  catch { return false; }
+}
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? { cache: 'no-store' } : {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Chưa kết nối được với ứng dụng.');
+  return data;
+}
+function fill(select, entries, selected) {
+  select.replaceChildren(...entries.map(([id, title]) => {
+    const option = element('option', title);
+    option.value = id;
+    return option;
+  }));
+  select.value = selected;
+}
+function renderCourse() {
+  const chapter = currentChapter();
+  const lesson = currentLesson();
+  fill($('volume'), [[1, 'Tập 1'], [2, 'Tập 2']], chapter.volume);
+  fill($('chapter'), state.curriculum.filter(item => item.volume === chapter.volume).map(item => [item.id, 'Chương ' + item.id + ' · ' + item.title]), chapter.id);
+  fill($('lesson-select'), chapter.lessons.map(item => [item.id, 'Bài ' + item.id + ' · ' + item.title]), lesson.id);
+  const context = 'Bài ' + lesson.id + ' · ' + lesson.title;
+  $('lesson-title').textContent = context;
+  $('ask-context').textContent = context;
+  $('note-context').textContent = context;
+  $('quiz-context').textContent = 'Chương ' + chapter.id + ' · ' + chapter.title;
+  $('summary').textContent = lesson.summary;
+  $('example').textContent = lesson.example;
+  configureSimulation(lesson.id);
+  renderQuiz();
+  renderNotes();
+}
+
+function showPane(name) {
+  if (!state.curriculum) return;
+  state.pane = name;
+  for (const pane of paneNames) $(pane).hidden = pane !== name;
+  for (const item of all('[data-pane]')) {
+    if (item.dataset.pane === name) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  }
+  $('lesson-label').hidden = name === 'quiz';
+  if (name === 'quiz') renderQuiz();
+  if (name === 'lesson' && !$('simulation').hidden) drawSimulation();
+}
+function setLesson(chapter, lesson) {
+  state.chapter = chapter.id;
+  state.lesson = lesson?.id ?? chapter.lessons[0].id;
+  state.askVersion++;
+  $('ai-output').hidden = true;
+  $('ask-to-note').hidden = true;
+  $('ask-form').querySelector('button').disabled = false;
+  renderCourse();
+}
+
+async function startQuiz(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const student = form.elements.student.value.trim();
+  const className = form.elements.className.value.trim();
+  if (!fieldPattern.test(student) || !fieldPattern.test(className)) {
+    $('quiz-message').textContent = 'Em hãy kiểm tra mã và lớp. Có thể dùng chữ, số, dấu cách, dấu chấm, gạch ngang hoặc gạch dưới.';
+    return;
+  }
+  const chapter = state.chapter;
+  const start = form.querySelector('button');
+  start.disabled = true;
+  $('quiz-message').textContent = 'Đang mở đề…';
+  try {
+    const data = await api('/api/quiz?chapter=' + chapter);
+    state.quizzes.set(chapter, { ...data, student, className, answers: new Map() });
+    if (state.chapter === chapter) {
+      $('quiz-message').textContent = '';
+      renderQuiz();
+      $('question-list').querySelector('input')?.focus();
+    }
+  } catch (error) {
+    if (state.chapter === chapter) $('quiz-message').textContent = error.message;
+  } finally {
+    start.disabled = false;
+  }
+}
+
+function renderQuiz() {
+  const quiz = state.quizzes.get(state.chapter);
+  $('quiz-start').hidden = Boolean(quiz);
+  $('quiz-form').hidden = !quiz || Boolean(quiz.result);
+  $('result').hidden = !quiz?.result;
+  if (!quiz) {
+    $('question-list').replaceChildren();
+    $('result').replaceChildren();
+  } else if (quiz.result) {
+    renderResult(quiz);
+  } else {
+    $('quiz-form').querySelector('button').disabled = Boolean(quiz.grading);
+    const groups = quiz.questions.map((q, index) => {
+      const field = element('fieldset');
+      field.append(element('legend', (index + 1) + '. ' + q.prompt));
+      for (const [optionIndex, option] of q.options.entries()) {
+        const label = element('label', undefined, 'option');
+        const input = element('input');
+        input.type = 'radio';
+        input.name = 'q-' + q.id;
+        input.checked = quiz.answers.get(q.id) === option;
+        input.disabled = Boolean(quiz.grading);
+        input.addEventListener('change', () => { quiz.answers.set(q.id, option); renderProgress(quiz); });
+        label.append(input, element('span', String.fromCharCode(65 + optionIndex) + '. ' + option));
+        field.append(label);
+      }
+      return field;
+    });
+    $('question-list').replaceChildren(...groups);
+    renderProgress(quiz);
+  }
+  renderDelivery();
+}
+function renderProgress(quiz) {
+  $('progress').value = quiz.answers.size;
+  $('progress-label').textContent = quiz.answers.size + '/10';
+}
+
+async function gradeQuiz(event) {
+  event.preventDefault();
+  const chapter = state.chapter;
+  const quiz = state.quizzes.get(chapter);
+  if (!quiz || quiz.result || quiz.grading) return;
+  if (quiz.answers.size < 10 && !confirm('Em còn ' + (10 - quiz.answers.size) + ' câu bỏ trống. Nộp bài ngay?')) return;
+  quiz.grading = true;
+  renderQuiz();
+  const body = {
+    chapter, attemptId: quiz.attemptId, student: quiz.student, className: quiz.className,
+    answers: quiz.questions.map(q => ({ id: q.id, choice: quiz.answers.get(q.id) ?? null })),
+  };
+  try {
+    quiz.result = await api('/api/grade', body);
+    state.pending.push(body);
+    const durable = persist(sessionStorage, 'goctoan-pending', state.pending);
+    if (state.chapter === chapter) {
+      $('quiz-message').textContent = durable ? '' : 'Tab này không lưu được lượt chờ gửi khi tải lại.';
+      renderQuiz();
+      if (state.pane === 'quiz') $('result').focus();
+    }
+    await deliver(body);
+  } catch (error) {
+    if (state.chapter === chapter) $('quiz-message').textContent = error.message;
+  } finally {
+    quiz.grading = false;
+    if (state.chapter === chapter && !quiz.result) renderQuiz();
+  }
+}
+function renderResult(quiz) {
+  const { score, total, review } = quiz.result;
+  const heading = element('h3', 'Kết quả của em');
+  const scoreLabel = element('strong', score + '/' + total + ' điểm', 'score');
+  const retry = button('Làm lại chương này', () => {
+    state.quizzes.delete(state.chapter);
+    $('quiz-message').textContent = '';
+    renderQuiz();
+    $('quiz-start').elements.student.focus();
+  });
+  const reviewItems = review.map((item, index) => {
+    const card = element('article', undefined, item.ok ? 'review correct' : 'review');
+    const heading = (index + 1) + '. ' + item.prompt;
+    card.append(element('h3', heading), element('p', (item.ok ? 'Đúng' : item.choice === null ? 'Bỏ trống' : 'Chưa đúng') + ' · Em chọn: ' + (item.choice ?? 'Chưa trả lời')),
+      element('p', 'Đáp án: ' + item.correct), element('p', item.explanation));
+    if (!item.ok) {
+      card.append(button('Ghi điều chưa hiểu', () => {
+        const lesson = currentChapter().lessons.find(l => l.id === item.lesson);
+        setLesson(currentChapter(), lesson);
+        delete $('note-form').dataset.edit;
+        $('note-input').value = 'Về câu “' + item.prompt + '”, em chưa hiểu ';
+        showPane('notes');
+        $('note-input').focus();
+      }));
+    }
+    return card;
+  });
+  $('result').replaceChildren(heading, scoreLabel, ...reviewItems, retry);
+}
+async function deliver(body) {
+  const id = body.attemptId;
+  if (state.sending.has(id)) return;
+  state.sending.add(id);
+  state.notices.set(id, 'Đang gửi điểm cho giáo viên…');
+  renderDelivery();
+  try {
+    const data = await api('/api/submit', body);
+    if (!data.saved) throw new Error('Chưa có xác nhận nhận điểm.');
+    state.pending = state.pending.filter(entry => entry.attemptId !== id);
+    persist(sessionStorage, 'goctoan-pending', state.pending);
+    state.notices.set(id, 'Đã gửi điểm cho giáo viên · Chương ' + body.chapter + '.');
+  } catch (error) {
+    state.notices.set(id, 'Chưa gửi được điểm. ' + error.message);
+  } finally {
+    state.sending.delete(id);
+    renderDelivery();
+  }
+}
+function renderDelivery() {
+  const output = $('delivery');
+  const rows = state.pending.map(body => {
+    const row = element('div', undefined, 'send-item');
+    const pendingMessage = state.notices.get(body.attemptId) || 'Điểm còn chờ gửi.';
+    row.append(element('p', 'Chương ' + body.chapter + ' · ' + pendingMessage));
+    if (!state.sending.has(body.attemptId)) row.append(button('Gửi lại điểm', () => deliver(body)));
+    return row;
+  });
+  const current = state.quizzes.get(state.chapter);
+  const message = current && state.notices.get(current.attemptId);
+  if (message?.startsWith('Đã gửi')) rows.unshift(element('p', message, 'send-item'));
+  output.hidden = rows.length === 0;
+  output.replaceChildren(...rows);
+}
+
+async function ask(event) {
+  event.preventDefault();
+  const input = $('ask-input');
+  const question = input.value.trim();
+  const version = ++state.askVersion;
+  const submit = event.currentTarget.querySelector('button');
+  const output = $('ai-output');
+  output.hidden = false;
+  output.textContent = 'Đang tìm gợi ý…';
+  $('ask-to-note').hidden = true;
+  submit.disabled = true;
+  try {
+    const data = await api('/api/ask', { question, lesson: state.lesson });
+    if (version !== state.askVersion) return;
+    output.textContent = (data.fallback ? 'Trợ lý AI đang chưa khả dụng. Em có thể xem lại kiến thức của bài này.\n\n' : '') + data.answer;
+  } catch (error) {
+    if (version === state.askVersion) output.textContent = error.message;
+  } finally {
+    if (version === state.askVersion) {
+      submit.disabled = false;
+      $('ask-to-note').hidden = false;
+      $('ask-to-note').onclick = () => {
+        delete $('note-form').dataset.edit;
+        $('note-input').value = question;
+        showPane('notes');
+        $('note-input').focus();
+      };
+    }
+  }
+}
+
+function renderNotes() {
+  const list = $('note-list');
+  if (!state.notes.length) {
+    list.replaceChildren(element('p', 'Em chưa lưu câu hỏi nào.', 'muted'));
+    return;
+  }
+  list.replaceChildren(...state.notes.map(note => {
+    const card = element('article', undefined, 'note');
+    card.append(element('h3', 'Bài ' + note.lesson + ' · ' + note.title), element('p', note.text));
+    const edit = button('Sửa câu hỏi', () => {
+      const chapter = state.curriculum.find(c => c.lessons.some(l => l.id === note.lesson));
+      if (chapter) setLesson(chapter, chapter.lessons.find(l => l.id === note.lesson));
+      $('note-input').value = note.text;
+      $('note-form').dataset.edit = note.id;
+      $('note-input').focus();
+    });
+    const remove = button('Xóa', () => {
+      if (!confirm('Xóa câu hỏi đã lưu?')) return;
+      state.notes = state.notes.filter(item => item.id !== note.id);
+      if ($('note-form').dataset.edit === note.id) {
+        delete $('note-form').dataset.edit;
+        $('note-input').value = '';
+      }
+      const saved = persist(localStorage, 'goctoan-notes', state.notes);
+      $('notes-message').textContent = saved ? 'Đã xóa câu hỏi.' : 'Trình duyệt chưa lưu được thay đổi.';
+      renderNotes();
+    });
+    card.append(edit, remove);
+    return card;
+  }));
+}
+
+const simulations = new Map([
+  [15, ['Thử thay đổi vị trí D và E', 'Tỉ lệ AD/AB (%)', 15, 85, 50, 'thales']],
+  [16, ['Khám phá đường trung bình', 'Độ dài BC (cm)', 6, 22, 14, 'midline']],
+  [17, ['Tỉ số hai đoạn do đường phân giác tạo ra', 'Tỉ lệ hình vẽ', 6, 16, 10, 'bisector']],
+  [33, ['So sánh hai tam giác đồng dạng', 'Tỉ số phóng to (%)', 55, 145, 110, 'similar']],
+  [34, ['So sánh các cạnh tương ứng', 'Tỉ số phóng to (%)', 55, 145, 110, 'similar']],
+  [35, ['Kiểm tra định lí Pythagore', 'Độ dài AC (cm)', 3, 16, 8, 'pythagoras']],
+  [36, ['So sánh hai tam giác vuông đồng dạng', 'Tỉ số phóng to (%)', 55, 145, 110, 'similar']],
+  [37, ['Phóng to và thu nhỏ hình', 'Tỉ số phóng to (%)', 55, 145, 110, 'similar']],
+  [38, ['Chiều cao và thể tích hình chóp tam giác đều', 'Chiều cao (cm)', 3, 15, 8, 'pyramid3']],
+  [39, ['Chiều cao và thể tích hình chóp tứ giác đều', 'Chiều cao (cm)', 3, 15, 8, 'pyramid4']],
+]);
+function configureSimulation(lesson) {
+  const sim = simulations.get(lesson);
+  $('simulation').hidden = !sim;
+  if (!sim) return;
+  const [title, label, min, max, value] = sim;
+  $('sim-title').textContent = title;
+  $('sim-label').textContent = label;
+  const control = $('sim-control');
+  control.min = min;
+  control.max = max;
+  control.value = value;
+  drawSimulation();
+}
+function drawSimulation() {
+  const sim = simulations.get(state.lesson);
+  if (!sim) return;
+  const mode = sim[5];
+  const value = Number($('sim-control').value);
+  const canvas = $('diagram');
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.font = 'bold 25px system-ui';
+  const line = (points, color = '#433099', fill = null, dashed = false) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 4;
+    ctx.setLineDash(dashed ? [8, 9] : []);
+    ctx.beginPath();
+    points.forEach(([x, y], index) => index ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    if (fill) { ctx.closePath(); ctx.fillStyle = fill; ctx.fill(); }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  };
+  const mark = (point, label, dx = 9, dy = -10) => {
+    const [x, y] = point;
+    ctx.fillStyle = '#2a195e';
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillText(label, x + dx, y + dy);
+  };
+  const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+  const unit = n => number.format(n);
+  let details;
+  if (mode === 'thales' || mode === 'midline' || mode === 'bisector') {
+    const scale = mode === 'midline' ? 0.68 + value / 42 : mode === 'bisector' ? 0.65 + value / 30 : 1;
+    const a = [283, 40];
+    const b = [330 - 245 * scale, 305];
+    const c = [330 + 245 * scale, 305];
+    line([a, b, c], '#433099', '#f1edff');
+    mark(a, 'A'); mark(b, 'B', -25, -8); mark(c, 'C', 8, 4);
+    if (mode === 'bisector') {
+      const ab = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      const ac = Math.hypot(a[0] - c[0], a[1] - c[1]);
+      const d = mix(b, c, ab / (ab + ac));
+      line([a, d], '#08745c'); mark(d, 'D', -3, 30);
+      const start = Math.atan2(c[1] - a[1], c[0] - a[0]);
+      const middle = Math.atan2(d[1] - a[1], d[0] - a[0]);
+      const end = Math.atan2(b[1] - a[1], b[0] - a[0]);
+      ctx.strokeStyle = '#08745c';
+      for (const [from, to] of [[start, middle], [middle, end]]) {
+        ctx.beginPath(); ctx.arc(a[0], a[1], 42, from + .025, to - .025); ctx.stroke();
+      }
+      details = 'AD là phân giác. BD/DC = AB/AC ≈ ' + unit(ab / ac) + '.';
+    } else {
+      const k = mode === 'midline' ? 0.5 : value / 100;
+      const d = mix(a, b, k), e = mix(a, c, k);
+      line([d, e], '#08745c'); mark(d, 'D', -25, 0); mark(e, 'E');
+      details = mode === 'midline'
+        ? 'D và E là hai trung điểm. DE ∥ BC và DE = ' + unit(value / 2) + ' cm khi BC = ' + value + ' cm.'
+        : 'DE ∥ BC. AD/AB = AE/AC = DE/BC = ' + unit(k) + '.';
+    }
+  } else if (mode === 'pythagoras') {
+    const a = [145, 295], b = [145, 151], c = [145 + 24 * value, 295];
+    line([a, b, c], '#433099', '#f1edff');
+    line([[145, 277], [163, 277], [163, 295]], '#08745c');
+    mark(a, 'A', -30, 0); mark(b, 'B', -15, -12); mark(c, 'C', 12, 8);
+    const ab = 6;
+    details = 'Góc A vuông. BC = √(' + unit(ab) + '² + ' + value + '²) ≈ ' + unit(Math.hypot(ab, value)) + ' cm.';
+  } else if (mode === 'similar') {
+    const k = value / 100;
+    const first = [[75, 250], [75, 115], [245, 250]];
+    const second = first.map(([x, y]) => [350 + (x - 75) * k, 250 + (y - 250) * k]);
+    line(first, '#433099', '#f1edff');
+    line(second, '#08745c', '#dcf8e9');
+    first.forEach((p, i) => mark(p, 'ABC'[i], i === 2 ? 10 : -27, i === 0 ? 22 : -8));
+    second.forEach((p, i) => mark(p, 'DEF'[i], i === 2 ? 10 : -27, i === 0 ? 22 : -8));
+    details = 'Các góc tương ứng không đổi. DE/AB = EF/BC = FD/CA = ' + unit(k) + '.';
+  } else {
+    const triangle = mode === 'pyramid3';
+    const base = triangle ? [[330, 240], [160, 298], [515, 298]] : [[187, 235], [467, 235], [520, 300], [135, 300]];
+    const foot = base.reduce((sum, point) => [sum[0] + point[0] / base.length, sum[1] + point[1] / base.length], [0, 0]);
+    const top = [foot[0], 220 - value * 11];
+    line(base, '#433099', '#dcf8e9');
+    base.forEach(point => line([top, point], '#433099'));
+    line([top, foot], '#08745c', null, true);
+    mark(top, 'S'); mark(foot, 'O', 10, 20);
+    const baseArea = triangle ? 9 * Math.sqrt(3) : 36;
+    details = 'Phác họa hình chóp có cạnh đáy 6 cm. Chiều cao SO = ' + value + ' cm. Thể tích ≈ ' + unit(baseArea * value / 3) + ' cm³.';
+  }
+  $('sim-values').textContent = details;
+  canvas.setAttribute('aria-label', details);
+}
+async function boot() {
+  try {
+    const data = await api('/api/course');
+    state.curriculum = data.curriculum;
+    state.notes = restore(localStorage, 'goctoan-notes');
+    state.pending = restore(sessionStorage, 'goctoan-pending');
+    $('boot').hidden = true;
+    $('picker').hidden = false;
+    renderCourse();
+    showPane('lesson');
+  } catch {
+    $('boot').textContent = 'Chưa tải được nội dung. ';
+    $('boot').append(button('Thử lại', boot));
+  }
+}
+all('[data-pane], [data-jump]').forEach(item => item.addEventListener('click', () => showPane(item.dataset.pane || item.dataset.jump)));
+$('volume').addEventListener('change', event => setLesson(state.curriculum.find(chapter => chapter.volume === Number(event.target.value))));
+$('chapter').addEventListener('change', event => {
+  $('quiz-message').textContent = '';
+  setLesson(state.curriculum.find(chapter => chapter.id === Number(event.target.value)));
+});
+$('lesson-select').addEventListener('change', event => setLesson(currentChapter(), currentChapter().lessons.find(lesson => lesson.id === Number(event.target.value))));
+$('quiz-start').addEventListener('submit', startQuiz);
+$('quiz-form').addEventListener('submit', gradeQuiz);
+$('ask-form').addEventListener('submit', ask);
+$('note-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const text = $('note-input').value.trim();
+  if (!text) return;
+  const lesson = currentLesson();
+  const note = { id: event.currentTarget.dataset.edit || crypto.randomUUID(), lesson: lesson.id, title: lesson.title, text };
+  state.notes = [note, ...state.notes.filter(entry => entry.id !== note.id)];
+  const saved = persist(localStorage, 'goctoan-notes', state.notes);
+  $('notes-message').textContent = saved ? 'Đã lưu câu hỏi.' : 'Trình duyệt chưa lưu được câu hỏi. Em hãy sao chép lại trước khi rời trang.';
+  delete event.currentTarget.dataset.edit;
+  $('note-input').value = '';
+  renderNotes();
+});
+$('sim-control').addEventListener('input', drawSimulation);
+boot();
+===== HẾT TỆP public/app.js =====
+

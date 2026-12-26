@@ -1,0 +1,6 @@
+{
+  "name": "Góc Toán 8",
+  "description": "Ứng dụng học và ôn luyện Toán lớp 8 theo bộ sách Kết nối tri thức với trợ lý AI, mô phỏng hình học và gửi điểm Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

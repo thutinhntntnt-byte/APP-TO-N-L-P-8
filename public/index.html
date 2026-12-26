@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8f7ff">
+  <title>Góc Toán 8</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap top-inner">
+    <div class="brand"><span class="mark" aria-hidden="true">π</span> Góc Toán 8</div>
+    <div class="top-right">
+      <span id="series-label" class="series">Kết nối tri thức</span>
+      <div id="user-bar" class="user-bar" hidden>
+        <span id="user-badge" class="user-badge"></span>
+        <button id="logout-btn" type="button" class="secondary logout-btn">Đăng xuất</button>
+      </div>
+      <button id="teacher-open-btn" type="button" class="secondary logout-btn">Giáo viên</button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <section class="hero" aria-labelledby="hero-title"><div>
+      <p class="volumes">Tập 1 &amp; Tập 2</p>
+      <h1 id="hero-title">Cùng học Toán 8</h1>
+      <p>Khám phá bài mới, thử sức với câu hỏi và xem lại từng bước giải.</p>
+    </div><div class="art" aria-hidden="true"><span>△</span><b>√</b><i>✦</i><em>x²</em></div></section>
+
+    <section id="encouragement-banner" class="encouragement" aria-label="Lời khích lệ học tập">
+      <span class="enc-icon" aria-hidden="true">✦</span>
+      <div>
+        <p class="enc-label">Lời khích lệ dành cho em</p>
+        <p id="encouragement-text" class="enc-text">Mỗi bài Toán em tự mình suy nghĩ hôm nay là một bước tiến vững chắc cho ngày mai. Đừng ngại thử sai — cứ làm từng bước một, em chắc chắn sẽ làm được!</p>
+      </div>
+    </section>
+
+    <section id="teacher-panel" class="card panel teacher-panel" hidden aria-labelledby="teacher-title">
+      <div class="teacher-head">
+        <div>
+          <h2 id="teacher-title">Cài đặt riêng cho giáo viên</h2>
+          <p class="muted">Chỉ giáo viên có mã mật khẩu mới có thể chỉnh sửa lời khích lệ, bài học và thêm câu hỏi ôn luyện.</p>
+        </div>
+        <button id="teacher-close-btn" type="button" class="secondary">Quay lại học</button>
+      </div>
+
+      <div id="teacher-setup-view" class="lesson-block" hidden>
+        <h3>Thiết lập mã mật khẩu giáo viên (lần đầu)</h3>
+        <p class="muted">Hãy tạo mã mật khẩu riêng (tối thiểu 6 kí tự) để bảo vệ khu vực cài đặt giáo viên. Nếu đã đặt biến bí mật <code>TEACHER_PASSWORD</code> trên máy chủ, hệ thống sẽ ưu tiên dùng mã đó.</p>
+        <form id="teacher-setup-form">
+          <div class="identity">
+            <label>Mã mật khẩu mới<input name="password" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="Nhập ít nhất 6 kí tự"></label>
+            <label>Nhập lại mã mật khẩu<input name="confirmPassword" type="password" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="Nhập lại mã mật khẩu"></label>
+          </div>
+          <p id="teacher-setup-message" class="error" role="status"></p>
+          <button type="submit" class="primary">Lưu mã mật khẩu và mở cài đặt</button>
+        </form>
+      </div>
+
+      <div id="teacher-login-view" class="lesson-block" hidden>
+        <h3>Nhập mã mật khẩu giáo viên</h3>
+        <form id="teacher-login-form">
+          <label>Mã mật khẩu<input name="password" type="password" required maxlength="128" autocomplete="current-password" placeholder="Nhập mã mật khẩu giáo viên"></label>
+          <p id="teacher-login-message" class="error" role="status"></p>
+          <button type="submit" class="primary">Mở khóa cài đặt</button>
+        </form>
+      </div>
+
+      <div id="teacher-dashboard-view" hidden>
+        <div class="teacher-bar">
+          <span class="context">Đã mở khóa khu vực giáo viên</span>
+          <button id="teacher-logout-btn" type="button" class="secondary logout-btn">Khóa &amp; đăng xuất giáo viên</button>
+        </div>
+
+        <div class="lesson-block">
+          <h3>1. Lời khích lệ hiển thị khi học sinh truy cập</h3>
+          <form id="teacher-encouragement-form">
+            <label>Nội dung lời khích lệ<textarea id="teacher-encouragement-input" required minlength="5" maxlength="500"></textarea></label>
+            <p id="teacher-encouragement-message" role="status"></p>
+            <div class="actions">
+              <button type="submit" class="primary">Lưu lời khích lệ</button>
+              <button id="teacher-encouragement-reset" type="button" class="secondary">Khôi phục mặc định</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="lesson-block">
+          <h3>2. Cập nhật nội dung &amp; bài tập bổ sung cho bài học</h3>
+          <form id="teacher-lesson-form">
+            <label>Chọn bài học<select id="teacher-lesson-select"></select></label>
+            <label>Kiến thức trọng tâm<textarea id="teacher-lesson-summary" required minlength="5" maxlength="2000"></textarea></label>
+            <label>Ví dụ có lời giải<textarea id="teacher-lesson-example" required minlength="5" maxlength="2000"></textarea></label>
+            <label>Bài tập / ghi chú giáo viên bổ sung (tùy chọn)<textarea id="teacher-lesson-extra" maxlength="2000" placeholder="Ví dụ: Bài tập về nhà, câu hỏi mở rộng hoặc lưu ý quan trọng cho học sinh…"></textarea></label>
+            <p id="teacher-lesson-message" role="status"></p>
+            <div class="actions">
+              <button type="submit" class="primary">Lưu nội dung bài học</button>
+              <button id="teacher-lesson-reset" type="button" class="secondary">Khôi phục bài gốc</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="lesson-block">
+          <h3>3. Thêm câu hỏi trắc nghiệm vào mục Ôn luyện</h3>
+          <form id="teacher-question-form">
+            <label>Thuộc bài học<select id="teacher-question-lesson"></select></label>
+            <label>Đề câu hỏi<textarea id="teacher-q-prompt" required minlength="5" maxlength="500" placeholder="Ví dụ: Tìm x biết 2x + 6 = 0."></textarea></label>
+            <div class="identity">
+              <label>Đáp án đúng<input id="teacher-q-correct" required maxlength="200" placeholder="Ví dụ: x = −3"></label>
+              <label>Phương án nhiễu 1<input id="teacher-q-d1" required maxlength="200" placeholder="Ví dụ: x = 3"></label>
+            </div>
+            <div class="identity">
+              <label>Phương án nhiễu 2<input id="teacher-q-d2" required maxlength="200" placeholder="Ví dụ: x = −6"></label>
+              <label>Phương án nhiễu 3<input id="teacher-q-d3" required maxlength="200" placeholder="Ví dụ: x = 6"></label>
+            </div>
+            <label>Lời giải thích<textarea id="teacher-q-explanation" required minlength="3" maxlength="600" placeholder="Ví dụ: 2x = −6 nên x = −3."></textarea></label>
+            <p id="teacher-question-message" role="status"></p>
+            <button type="submit" class="primary">Thêm câu hỏi mới</button>
+          </form>
+          <div class="teacher-q-wrap">
+            <h4>Câu hỏi giáo viên đã thêm</h4>
+            <div id="teacher-question-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="login-screen" class="card login-card" aria-labelledby="login-title">
+      <h2 id="login-title">Đăng nhập</h2>
+      <p>Nhập họ và tên cùng lớp của em để vào học, làm bài ôn luyện và gửi điểm cho giáo viên.</p>
+      <form id="login-form">
+        <div class="identity">
+          <label>Họ và tên<input name="fullName" required maxlength="60" placeholder="Ví dụ: Nguyễn Minh Anh" autocomplete="name"></label>
+          <label>Lớp<input name="className" required maxlength="40" placeholder="Ví dụ: 8A4 hoặc 8/1" autocomplete="organization"></label>
+        </div>
+        <p id="login-message" class="error" role="status"></p>
+        <button type="submit" class="primary">Đăng nhập</button>
+      </form>
+    </section>
+
+    <div id="app-content" hidden>
+      <nav class="tabs" aria-label="Mục học tập">
+        <button type="button" data-pane="lesson" aria-current="page"><span aria-hidden="true">▤</span>Bài mới</button>
+        <button type="button" data-pane="ask"><span aria-hidden="true">✦</span>Hỏi trợ lý</button>
+        <button type="button" data-pane="quiz"><span aria-hidden="true">✓</span>Ôn luyện</button>
+        <button type="button" data-pane="notes"><span aria-hidden="true">?</span>Câu hỏi mang lên lớp</button>
+      </nav>
+
+      <p id="boot" role="status">Đang mở nội dung học…</p>
+      <section id="picker" class="card picker" hidden aria-label="Chọn nội dung học">
+        <label>Tập<select id="volume"></select></label>
+        <label>Chương<select id="chapter"></select></label>
+        <label id="lesson-label">Bài học<select id="lesson-select"></select></label>
+      </section>
+
+      <section id="lesson" class="card panel" hidden aria-labelledby="lesson-title">
+        <h2 id="lesson-title"></h2>
+        <div class="lesson-block"><h3>Kiến thức trọng tâm</h3><p id="summary"></p></div>
+        <div class="lesson-block example"><h3>Ví dụ có lời giải</h3><p id="example"></p></div>
+        <div id="extra-exercise-block" class="lesson-block teacher-extra" hidden><h3>Bài tập &amp; ghi chú giáo viên bổ sung</h3><p id="extra-exercise"></p></div>
+        <div id="simulation" class="lesson-block simulation" hidden>
+          <h3 id="sim-title"></h3>
+          <canvas id="diagram" width="660" height="360" aria-label="Sơ đồ hình học tương tác"></canvas>
+          <label id="sim-control-label"><span id="sim-label"></span><input id="sim-control" type="range"></label>
+          <p id="sim-values"></p>
+        </div>
+        <div class="actions"><button type="button" class="primary" data-jump="quiz">Ôn chương này</button><button type="button" class="secondary" data-jump="ask">Hỏi về bài này</button></div>
+      </section>
+
+      <section id="ask" class="card panel" hidden aria-labelledby="ask-title">
+        <h2 id="ask-title">Hỏi trợ lý</h2>
+        <p id="ask-context" class="context"></p>
+        <p class="muted">Trợ lý không đưa ngay đáp án mà sẽ hỏi bước em đang làm và gợi ý từng bước để em tự giải.</p>
+        <div id="ai-output" class="chat-log" role="status" hidden></div>
+        <form id="ask-form">
+          <label><span id="ask-input-label">Câu hỏi của em</span><textarea id="ask-input" required minlength="5" maxlength="1200" placeholder="Ví dụ: Em nên bắt đầu từ đâu để chứng minh hai tam giác đồng dạng?"></textarea></label>
+          <p class="muted">Chỉ nhập nội dung bài Toán. Tránh ghi họ tên, số điện thoại hoặc thông tin cá nhân.</p>
+          <div class="actions">
+            <button id="ask-submit" class="primary" type="submit">Nhận gợi ý</button>
+            <button id="ask-reset" class="secondary" type="button" hidden>Hỏi câu khác</button>
+            <button id="ask-to-note" class="secondary" type="button" hidden>Lưu câu hỏi mang lên lớp</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="quiz" class="card panel" hidden aria-labelledby="quiz-title">
+        <h2 id="quiz-title">Ôn luyện 10 câu</h2>
+        <p id="quiz-context" class="context"></p>
+        <p>Mỗi câu đúng được 1 điểm. Điểm và chi tiết từng câu sẽ được gửi đến giáo viên theo họ và tên và lớp của em.</p>
+        <form id="quiz-start">
+          <div id="quiz-student-summary" class="student-summary"></div>
+          <div class="actions">
+            <button type="submit" class="primary">Bắt đầu làm bài</button>
+          </div>
+        </form>
+        <p id="quiz-message" role="status"></p>
+        <form id="quiz-form" hidden>
+          <div class="meter"><label for="progress">Đã trả lời <span id="progress-label">0/10</span></label><progress id="progress" value="0" max="10"></progress></div>
+          <div id="question-list"></div>
+          <button class="primary" type="submit">Nộp bài và xem điểm</button>
+        </form>
+        <div id="result" hidden tabindex="-1"></div>
+        <div id="delivery" hidden aria-live="polite"></div>
+      </section>
+
+      <section id="notes" class="card panel" hidden aria-labelledby="notes-title">
+        <h2 id="notes-title">Câu hỏi mang lên lớp</h2>
+        <p>Ghi lại điều em muốn hỏi giáo viên. Danh sách được lưu trong trình duyệt này.</p>
+        <p id="note-context" class="context"></p>
+        <form id="note-form">
+          <label>Điều em muốn hỏi<textarea maxlength="1200" required id="note-input" placeholder="Em chưa rõ tại sao…"></textarea></label>
+          <button class="primary" type="submit">Lưu câu hỏi</button>
+        </form>
+        <p id="notes-message" role="status"></p>
+        <div id="note-list"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
